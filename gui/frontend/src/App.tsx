@@ -10,6 +10,8 @@ import { Tasks } from './components/Tasks';
 import { Docs } from './components/Docs';
 import { Toaster } from './components/ui/sonner';
 import { CredentialsProvider } from './components/CredentialsContext';
+import { SystemPerformancePanel } from './components/SystemPerformancePanel';
+import { Calibration } from './components/Calibration';
 
 /**
  * Top-level navigation:
@@ -24,7 +26,7 @@ import { CredentialsProvider } from './components/CredentialsContext';
  * Both detail screens are reachable from a list-tab click. `detailOrigin`
  * records which tab opened the detail so "Back" returns there.
  */
-type Tab = 'Home' | 'Captures' | 'Tasks' | 'Results' | 'Docs';
+type Tab = 'Home' | 'Captures' | 'Calibration' | 'Tasks' | 'Results' | 'Docs';
 /** A "capture detail" view appears under both Captures (manage) and Results
  *  (browse outputs) — distinct components, single shared origin tracker. */
 type View = Tab | 'CaptureManage' | 'CaptureResults';
@@ -97,9 +99,11 @@ export default function App() {
             />
             <NavButton active={navActive === 'Home'} onClick={() => goToTab('Home')}>Home</NavButton>
             <NavButton active={navActive === 'Captures'} onClick={() => goToTab('Captures')}>Captures</NavButton>
+            <NavButton active={navActive === 'Calibration'} onClick={() => goToTab('Calibration')}>Calibration</NavButton>
             <NavButton active={navActive === 'Tasks'} onClick={() => goToTab('Tasks')}>Tasks</NavButton>
             <NavButton active={navActive === 'Results'} onClick={() => goToTab('Results')}>Results</NavButton>
             <NavButton active={navActive === 'Docs'} onClick={() => goToTab('Docs')}>Docs</NavButton>
+            <SystemPerformancePanel />
           </div>
         </div>
       </nav>
@@ -115,6 +119,7 @@ export default function App() {
         {view === 'Captures' && (
           <CapturesList onOpen={openCaptureForManage} />
         )}
+        {view === 'Calibration' && <Calibration />}
         {view === 'Tasks' && (
           <Tasks
             onBrowseOutputs={browseOutputsFromCell}

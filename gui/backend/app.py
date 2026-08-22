@@ -27,6 +27,147 @@ import threading
 from datetime import datetime
 from pathlib import Path
 
+
+# ---------------------------------------------------------------------------
+# Cross-platform subprocess helpers
+# ---------------------------------------------------------------------------
+
+_IS_WINDOWS = os.name == "nt"
+
+
+def _detached_popen_kwargs() -> dict:
+    """Return platform-appropriate kwargs for an independent child process.
+
+    POSIX uses a new session/process group. Windows has no ``setsid`` or
+    ``SIGCHLD``; ``CREATE_NEW_PROCESS_GROUP`` gives us a group that can be
+    managed independently from the Flask process.
+    """
+    if _IS_WINDOWS:
+        flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        return {"creationflags": flags}
+    return {"start_new_session": True}
+
+
+def _reap_process_async(proc: subprocess.Popen, label: str) -> None:
+    """Wait for a child in a daemon thread so it cannot become a zombie.
+
+    This removes the need for a global SIGCHLD handler and works on both
+    Windows and POSIX. Callers that already wait on the process themselves
+    (the task queue) must not use this helper.
+    """
+    def _wait() -> None:
+        try:
+            proc.wait()
+        except Exception as exc:  # pragma: no cover - defensive logging
+            print(f"---> WARN: background wait failed for {label}: {exc}")
+
+    threading.Thread(
+        target=_wait,
+        name=f"process-reaper-{label}-{proc.pid}",
+        daemon=True,
+    ).start()
+
+
+def _pid_is_running(pid: int | str | None) -> bool:
+    """Return whether *pid* currently identifies a live process.
+
+    ``os.kill(pid, 0)`` is the traditional POSIX probe, but it is unsafe to
+    use as a Windows liveness check because Windows implements ``os.kill``
+    with different semantics. Use the Win32 process API instead.
+    """
+    try:
+        pid_int = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid_int <= 0:
+        return False
+
+    if _IS_WINDOWS:
+        import ctypes
+        from ctypes import wintypes
+
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        ERROR_ACCESS_DENIED = 5
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        open_process = kernel32.OpenProcess
+        open_process.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        open_process.restype = wintypes.HANDLE
+        get_exit_code = kernel32.GetExitCodeProcess
+        get_exit_code.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
+        get_exit_code.restype = wintypes.BOOL
+        close_handle = kernel32.CloseHandle
+        close_handle.argtypes = (wintypes.HANDLE,)
+        close_handle.restype = wintypes.BOOL
+
+        handle = open_process(PROCESS_QUERY_LIMITED_INFORMATION, False, pid_int)
+        if not handle:
+            # Access denied means the process exists but cannot be queried.
+            return ctypes.get_last_error() == ERROR_ACCESS_DENIED
+        try:
+            code = wintypes.DWORD()
+            return bool(get_exit_code(handle, ctypes.byref(code))) and code.value == STILL_ACTIVE
+        finally:
+            close_handle(handle)
+
+    try:
+        os.kill(pid_int, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def _terminate_process_tree(pid: int | str | None) -> tuple[bool, str]:
+    """Terminate a runner and its descendants on Windows or POSIX."""
+    try:
+        pid_int = int(pid)
+    except (TypeError, ValueError):
+        return False, "invalid pid"
+    if pid_int <= 0:
+        return False, "invalid pid"
+    if not _pid_is_running(pid_int):
+        return True, "process already exited"
+
+    if _IS_WINDOWS:
+        # /T includes descendants; /F is needed for reliable termination of
+        # Python/CUDA workers that do not own a message loop. Hide taskkill's
+        # transient console window when the backend itself is windowless.
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        completed = subprocess.run(
+            ["taskkill", "/PID", str(pid_int), "/T", "/F"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            check=False,
+            creationflags=creationflags,
+        )
+        output = (completed.stdout or "").strip()
+        if completed.returncode == 0 or not _pid_is_running(pid_int):
+            return True, output or "process tree terminated"
+        return False, output or f"taskkill exited with code {completed.returncode}"
+
+    # Runners are launched with start_new_session=True, so their PID is also
+    # the process-group id. Kill the whole group to avoid orphan GPU workers.
+    try:
+        os.killpg(pid_int, signal.SIGTERM)
+    except ProcessLookupError:
+        return True, "process already exited"
+    except (PermissionError, OSError) as exc:
+        try:
+            os.kill(pid_int, signal.SIGTERM)
+        except ProcessLookupError:
+            return True, "process already exited"
+        except OSError as fallback_exc:
+            return False, f"could not terminate process: {fallback_exc}"
+        return True, f"process terminated without group signal ({exc})"
+    return True, "SIGTERM sent to process group"
+
+
 # Make the parent ``mamma_release`` repo importable so ``from inference...``
 # works for ``bootstrap_env()`` below. Same bridge ``runner_main.py`` uses.
 _REPO_ROOT = Path(__file__).resolve().parents[2]  # backend -> gui -> mamma_release
@@ -35,6 +176,8 @@ if str(_REPO_ROOT) not in sys.path:
 
 from flask import Flask, jsonify, request, send_file
 from flask_cors import CORS
+
+from system_metrics import collect_system_metrics
 
 from inference.env import bootstrap_env  # noqa: E402
 
@@ -261,6 +404,17 @@ _register_data_readiness(app)
 from dataset_downloader import register_routes as _register_dataset_downloader  # noqa: E402
 _register_dataset_downloader(app)
 
+# OpenCV ChArUco rig calibration (Calibration tab).  Kept in its own module
+# because video scanning and calibration jobs are independent of pipeline runs.
+from calibration_api import register_routes as _register_calibration  # noqa: E402
+_register_calibration(app, repo_root=_REPO_ROOT, data_dir=_DEFAULT_DATA_DIR)
+
+
+@app.route("/api/system/metrics", methods=["GET"])
+def system_metrics():
+    """Live CPU, system-memory, GPU, and VRAM utilization."""
+    return jsonify(collect_system_metrics())
+
 
 # ---------------------------------------------------------------------------
 # Task queue + coordinator
@@ -458,17 +612,22 @@ class TaskQueue:
         # immediately mark its first step Running without racing the
         # transition.
         db.bump_task_processes_from_queued_to_waiting(task_id)
-        proc = subprocess.Popen(
-            [sys.executable, "-m", "runner_main",
-             "--task", task_json_path,
-             "--task-id", str(task_id),
-             "--out-tag", str(output_id),
-             "--log-tag", str(task_id)],
-            stdout=log_fp,
-            stderr=subprocess.STDOUT,
-            cwd=os.path.dirname(os.path.abspath(__file__)),
-            start_new_session=True,
-        )
+        try:
+            proc = subprocess.Popen(
+                [sys.executable, "-m", "runner_main",
+                 "--task", task_json_path,
+                 "--task-id", str(task_id),
+                 "--out-tag", str(output_id),
+                 "--log-tag", str(task_id)],
+                stdout=log_fp,
+                stderr=subprocess.STDOUT,
+                cwd=os.path.dirname(os.path.abspath(__file__)),
+                **_detached_popen_kwargs(),
+            )
+        finally:
+            # Popen duplicates/inherits the OS handle. Keeping the parent's
+            # handle open leaks descriptors and locks runner.log on Windows.
+            log_fp.close()
         db.set_task_runner_pid(task_id, proc.pid)
         print(f"---> Started runner pid={proc.pid} for task_id={task_id} (log: {runner_log})")
         return proc
@@ -1319,16 +1478,14 @@ def delete_capture_db_row():
         pid = full.get("runnerPid") if full else None
         if not pid:
             continue
-        try:
-            os.kill(int(pid), 0)
+        if _pid_is_running(pid):
             return jsonify({
                 "error": (
                     f"Task #{t['taskId']} (runner pid={pid}) is still running. "
                     "Stop it from the Tasks tab first, then delete the capture."
                 ),
             }), 409
-        except ProcessLookupError:
-            pass  # stale pid, safe to drop
+        # Stale PID: safe to drop.
 
     result = db.force_delete_capture_by_path(abs_path)
     if not result["deleted"]:
@@ -1547,6 +1704,94 @@ def get_task_history():
     except Exception as e:
         print(f"Error fetching task history: {e}")
         return jsonify({"error": str(e)}), 500
+
+
+_CONSOLE_DEFAULT_LIMIT = 128 * 1024
+_CONSOLE_MAX_LIMIT = 512 * 1024
+
+
+def _task_runner_log_path(task_id: int) -> str | None:
+    """Resolve the runner log using the same layout as TaskQueue."""
+    info = db.get_task_console_info(task_id)
+    if not info:
+        return None
+    config = {}
+    task_json_path = info.get("task_json_path")
+    if task_json_path and os.path.isfile(task_json_path):
+        try:
+            config = load_config_file(task_json_path) or {}
+        except Exception:
+            config = {}
+    global_config = config.get("global") or {}
+    output_path = info.get("output_path") or DEFAULT_OUTPUT_DIR
+    jobs_log_dir = global_config.get("jobs_log_dir") or os.path.join(output_path, "logs")
+    return os.path.join(jobs_log_dir, LOCAL_USER, str(task_id), "runner.log")
+
+
+@app.route("/api/tasks/<int:task_id>/console", methods=["GET"])
+def get_task_console(task_id):
+    """Read an incremental runner, process-stdout, or process-stderr chunk."""
+    runner_path = _task_runner_log_path(task_id)
+    if runner_path is None:
+        return jsonify({"error": "Task not found"}), 404
+
+    process_id = request.args.get("processId")
+    stream = request.args.get("stream", "runner")
+    if process_id:
+        if stream not in {"stdout", "stderr"}:
+            return jsonify({"error": "stream must be stdout or stderr for a process"}), 400
+        path = db.get_process_console_path(task_id, process_id, stream)
+        if path is None:
+            return jsonify({"error": "Process not found for this task"}), 404
+    else:
+        if stream != "runner":
+            return jsonify({"error": "processId is required for stdout or stderr"}), 400
+        path = runner_path
+
+    try:
+        offset = max(0, int(request.args.get("offset", "0")))
+        limit = int(request.args.get("limit", str(_CONSOLE_DEFAULT_LIMIT)))
+    except ValueError:
+        return jsonify({"error": "offset and limit must be integers"}), 400
+    limit = max(1024, min(limit, _CONSOLE_MAX_LIMIT))
+
+    if not os.path.isfile(path):
+        return jsonify({
+            "taskId": str(task_id),
+            "content": "",
+            "nextOffset": 0,
+            "fileSize": 0,
+            "exists": False,
+            "reset": offset > 0,
+            "truncated": False,
+            "stream": stream,
+        })
+
+    try:
+        file_size = os.path.getsize(path)
+        reset = offset > file_size
+        if reset:
+            offset = 0
+        # Bound initial/history reads to the newest `limit` bytes. Incremental
+        # polls continue from nextOffset and therefore normally read only a
+        # few appended lines.
+        truncated = file_size - offset > limit
+        start = max(offset, file_size - limit) if truncated else offset
+        with open(path, "rb") as log_file:
+            log_file.seek(start)
+            content = log_file.read(limit)
+        return jsonify({
+            "taskId": str(task_id),
+            "content": content.decode("utf-8", errors="replace"),
+            "nextOffset": start + len(content),
+            "fileSize": file_size,
+            "exists": True,
+            "reset": reset or start != offset,
+            "truncated": truncated,
+            "stream": stream,
+        })
+    except OSError as exc:
+        return jsonify({"error": f"Could not read task console: {exc}"}), 500
 
 
 # ---------------------------------------------------------------------------
@@ -1851,19 +2096,13 @@ def delete_task(task_id):
         return jsonify({"error": f"Task {task_id} not found"}), 404
 
     pid = task.get("runnerPid")
-    if pid:
-        try:
-            os.kill(int(pid), 0)  # signal 0 = liveness probe
-            return jsonify({
-                "error": (
-                    f"Task {task_id}'s runner (pid={pid}) is still running. "
-                    "Stop it first, then delete."
-                ),
-            }), 409
-        except ProcessLookupError:
-            pass  # stale pid, safe to drop
-        except Exception as e:
-            print(f"Error checking runner pid={pid}: {e}")
+    if pid and _pid_is_running(pid):
+        return jsonify({
+            "error": (
+                f"Task {task_id}'s runner (pid={pid}) is still running. "
+                "Stop it first, then delete."
+            ),
+        }), 409
 
     removed = db.delete_task_with_processes(task_id)
     if not removed:
@@ -1883,22 +2122,25 @@ def stop_task(task_id):
     dropped_from_queue = _task_queue.cancel_queued(task_id)
 
     pid = task.get("runnerPid")
+    termination_ok = True
+    termination_detail = "removed from queue" if dropped_from_queue else "no runner pid"
     if pid and not dropped_from_queue:
-        try:
-            os.kill(int(pid), signal.SIGTERM)
-            print(f"Sent SIGTERM to runner pid={pid} for task {task_id}")
-        except ProcessLookupError:
-            print(f"Runner pid={pid} for task {task_id} already exited")
-        except Exception as e:
-            print(f"Error signaling runner pid={pid}: {e}")
+        termination_ok, termination_detail = _terminate_process_tree(pid)
+        print(
+            f"---> Stop task_id={task_id}, runner pid={pid}: "
+            f"ok={termination_ok}; {termination_detail}"
+        )
 
     cancelled = db.cancel_all_task_processes(task_id)
+    status_code = 200 if termination_ok else 500
     return jsonify({
-        "message": f"Task {task_id} stopped",
+        "message": f"Task {task_id} stopped" if termination_ok else f"Task {task_id} marked cancelled, but its runner could not be stopped",
         "runnerPid": pid,
         "cancelledProcesses": cancelled,
         "droppedFromQueue": dropped_from_queue,
-    })
+        "terminationOk": termination_ok,
+        "terminationDetail": termination_detail,
+    }), status_code
 
 
 @app.route("/api/tasks/<int:task_id>/restart", methods=["POST"])
@@ -2006,7 +2248,10 @@ def set_concurrency_setting():
 # fetch the no-login demo sequence (mamma_example) with one click.
 # ---------------------------------------------------------------------------
 
-_EXAMPLE_SCRIPT = _REPO_ROOT / "data" / "download_example.sh"
+_EXAMPLE_SCRIPT_SH = _REPO_ROOT / "data" / "download_example.sh"
+_EXAMPLE_SCRIPT_PS1 = _REPO_ROOT / "data" / "download_example.ps1"
+_EXAMPLE_SCRIPT_BAT = _REPO_ROOT / "data" / "download_example.bat"
+_EXAMPLE_SCRIPT_CMD = _REPO_ROOT / "data" / "download_example.cmd"
 _EXAMPLE_VIDEOS_DIR = (
     _REPO_ROOT / "data" / "mamma_example" / "pushing_and_lifting_from_ground" / "videos"
 )
@@ -2019,6 +2264,42 @@ _example_download = {
     "started_at": None,    # ISO timestamp of the most recent run
     "last_error": None,    # last failure message, cleared on next start
 }
+
+
+def _example_download_command() -> tuple[list[str] | None, str | None]:
+    """Resolve the example downloader for the current platform.
+
+    Native Windows launchers are preferred. The original .sh remains usable
+    when Git Bash/MSYS2/WSL has placed ``bash`` on PATH.
+    """
+    if _IS_WINDOWS:
+        if _EXAMPLE_SCRIPT_PS1.is_file():
+            powershell = shutil.which("powershell.exe") or shutil.which("pwsh.exe")
+            if powershell:
+                return [
+                    powershell, "-NoProfile", "-ExecutionPolicy", "Bypass",
+                    "-File", str(_EXAMPLE_SCRIPT_PS1),
+                ], None
+        for script in (_EXAMPLE_SCRIPT_BAT, _EXAMPLE_SCRIPT_CMD):
+            if script.is_file():
+                cmd = os.environ.get("COMSPEC") or shutil.which("cmd.exe")
+                if cmd:
+                    return [cmd, "/d", "/s", "/c", str(script)], None
+        bash = shutil.which("bash.exe") or shutil.which("bash")
+        if _EXAMPLE_SCRIPT_SH.is_file() and bash:
+            return [bash, str(_EXAMPLE_SCRIPT_SH)], None
+        return None, (
+            "No Windows example-download launcher was found. Add "
+            "data/download_example.ps1 (preferred), .bat/.cmd, or install "
+            "Git Bash and keep data/download_example.sh."
+        )
+
+    bash = shutil.which("bash")
+    if not _EXAMPLE_SCRIPT_SH.is_file():
+        return None, f"missing script: {_EXAMPLE_SCRIPT_SH}"
+    if not bash:
+        return None, "bash was not found on PATH"
+    return [bash, str(_EXAMPLE_SCRIPT_SH)], None
 
 
 def _example_data_present() -> bool:
@@ -2089,19 +2370,20 @@ def trigger_example_download():
             return jsonify(snap), 409
         if snap["state"] == "ready":
             return jsonify(snap)
-        if not _EXAMPLE_SCRIPT.is_file():
-            return jsonify({"error": f"missing script: {_EXAMPLE_SCRIPT}"}), 500
+        command, command_error = _example_download_command()
+        if command is None:
+            return jsonify({"error": command_error or "No download command available"}), 500
         _EXAMPLE_LOG.parent.mkdir(parents=True, exist_ok=True)
         # Truncate the log so the tail reflects only this run
         log_fp = open(_EXAMPLE_LOG, "wb")
         try:
             proc = subprocess.Popen(
-                ["bash", str(_EXAMPLE_SCRIPT)],
+                command,
                 cwd=str(_REPO_ROOT),
                 stdout=log_fp,
                 stderr=subprocess.STDOUT,
                 stdin=subprocess.DEVNULL,
-                start_new_session=True,
+                **_detached_popen_kwargs(),
             )
         except OSError as e:
             log_fp.close()
@@ -2110,6 +2392,7 @@ def trigger_example_download():
         # Popen owns the fd now; closing here is fine because Popen dup'd it
         log_fp.close()
         _example_download["process"] = proc
+        _reap_process_async(proc, "example-download")
         _example_download["started_at"] = datetime.utcnow().isoformat() + "Z"
         _example_download["last_error"] = None
         return jsonify(_example_state_snapshot())
@@ -2193,9 +2476,16 @@ def _find_rerun_binary() -> str | None:
 
     home = os.path.expanduser("~")
     for root in ("miniforge3", "mambaforge", "miniconda3", "anaconda3"):
-        for candidate in glob(os.path.join(home, root, "envs", "*", "bin", "rerun")):
-            if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
-                return candidate
+        env_globs = (
+            os.path.join(home, root, "envs", "*", "Scripts", "rerun.exe"),
+            os.path.join(home, root, "envs", "*", "Library", "bin", "rerun.exe"),
+        ) if _IS_WINDOWS else (
+            os.path.join(home, root, "envs", "*", "bin", "rerun"),
+        )
+        for pattern in env_globs:
+            for candidate in glob(pattern):
+                if os.path.isfile(candidate) and (_IS_WINDOWS or os.access(candidate, os.X_OK)):
+                    return candidate
     return None
 
 
@@ -2228,12 +2518,184 @@ def open_rrd():
             [rerun_bin, path],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            start_new_session=True,  # detach from this Flask process
+            **_detached_popen_kwargs(),
         )
     except OSError as e:
         return jsonify({"error": f"Failed to launch {rerun_bin}: {e}"}), 500
 
+    _reap_process_async(proc, "rerun-viewer")
     return jsonify({"ok": True, "pid": proc.pid, "path": path, "binary": rerun_bin})
+
+
+# ---------------------------------------------------------------------------
+# Animated humanoid rig export (SMPL-X -> FBX/GLB via Blender)
+# ---------------------------------------------------------------------------
+
+def _find_blender_binary() -> str | None:
+    """Locate Blender for background rig exports.
+
+    An explicit MAMMA_BLENDER_BIN wins, followed by PATH and conventional
+    install locations. The Windows glob covers versioned folders such as
+    ``Blender Foundation/Blender 5.1/blender.exe``.
+    """
+    from glob import glob
+
+    override = os.environ.get("MAMMA_BLENDER_BIN")
+    if override:
+        override = os.path.abspath(os.path.expanduser(override))
+        return override if os.path.isfile(override) else None
+
+    on_path = shutil.which("blender")
+    if on_path:
+        return on_path
+
+    patterns: list[str]
+    if _IS_WINDOWS:
+        program_files = [
+            os.environ.get("ProgramFiles", r"C:\Program Files"),
+            os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"),
+        ]
+        patterns = [
+            os.path.join(root, "Blender Foundation", "Blender*", "blender.exe")
+            for root in program_files if root
+        ]
+    elif sys.platform == "darwin":
+        patterns = ["/Applications/Blender.app/Contents/MacOS/Blender"]
+    else:
+        patterns = ["/usr/bin/blender", "/usr/local/bin/blender", "/snap/bin/blender"]
+
+    candidates = [candidate for pattern in patterns for candidate in glob(pattern)]
+    candidates.sort(reverse=True)
+    return next((candidate for candidate in candidates if os.path.isfile(candidate)), None)
+
+
+def _smplx_model_for_result(result_dir: str) -> str | None:
+    """Resolve the neutral SMPL-X model used for a ma_3d result."""
+    model_roots: list[str] = []
+    run_args_path = os.path.join(result_dir, "run_args.json")
+    try:
+        with open(run_args_path, "r", encoding="utf-8") as stream:
+            run_args = json.load(stream)
+        if run_args.get("smplx_models"):
+            model_roots.append(str(run_args["smplx_models"]))
+    except (OSError, ValueError, TypeError):
+        pass
+
+    env_model_root = os.environ.get("MAMMA_SMPLX_LOCKHEAD_MODELS")
+    if env_model_root:
+        model_roots.append(env_model_root)
+    model_roots.append(str(_REPO_ROOT / "data" / "body_models" / "smplx_locked_head"))
+
+    for root in model_roots:
+        root = os.path.abspath(os.path.expanduser(root))
+        candidates = (
+            root,
+            os.path.join(root, "SMPLX_NEUTRAL.npz"),
+            os.path.join(root, "smplx", "SMPLX_NEUTRAL.npz"),
+        )
+        for candidate in candidates:
+            if os.path.isfile(candidate) and candidate.lower().endswith(".npz"):
+                return candidate
+    return None
+
+
+@app.route("/api/rig/export", methods=["POST"])
+def export_humanoid_rig():
+    """Export all people in a ma_3d result directory as animated rigs."""
+    data = request.json or {}
+    requested_path = (data.get("path") or "").strip()
+    file_format = str(data.get("format") or "fbx").lower()
+    if not requested_path:
+        return jsonify({"error": "path is required"}), 400
+    if file_format not in {"fbx", "glb"}:
+        return jsonify({"error": "format must be 'fbx' or 'glb'"}), 400
+    try:
+        fps = float(data.get("fps") or 30)
+    except (TypeError, ValueError):
+        return jsonify({"error": "fps must be a number"}), 400
+    if not 1 <= fps <= 240:
+        return jsonify({"error": "fps must be between 1 and 240"}), 400
+
+    result_dir = _safe_full_path(requested_path)
+    if result_dir is None:
+        return jsonify({"error": "Invalid path"}), 400
+    if not os.path.isdir(result_dir):
+        return jsonify({"error": f"Result directory not found: {result_dir}"}), 404
+
+    prediction_files = sorted(Path(result_dir).glob("smplx_params_body_id-*.npz"))
+    if not prediction_files:
+        return jsonify({
+            "error": "No smplx_params_body_id-*.npz files were found. Export from a completed ma_3d output.",
+        }), 404
+
+    blender_bin = _find_blender_binary()
+    if not blender_bin:
+        return jsonify({
+            "error": "Blender was not found. Install Blender or set MAMMA_BLENDER_BIN to blender.exe.",
+        }), 500
+    model_path = _smplx_model_for_result(result_dir)
+    if not model_path:
+        return jsonify({
+            "error": "SMPLX_NEUTRAL.npz was not found. Configure MAMMA_SMPLX_LOCKHEAD_MODELS.",
+        }), 500
+
+    script_path = _REPO_ROOT / "scripts" / "export_smplx_rig_blender.py"
+    if not script_path.is_file():
+        return jsonify({"error": f"Rig export script not found: {script_path}"}), 500
+
+    output_dir = os.path.join(result_dir, "rig_exports")
+    os.makedirs(output_dir, exist_ok=True)
+    command = [
+        blender_bin,
+        "--background",
+        "--python", str(script_path),
+        "--",
+        "--input-dir", result_dir,
+        "--model", model_path,
+        "--output-dir", output_dir,
+        "--format", file_format,
+        "--fps", str(fps),
+        "--max-influences", "4",
+    ]
+    run_kwargs = {}
+    if _IS_WINDOWS:
+        run_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        completed = subprocess.run(
+            command,
+            cwd=str(_REPO_ROOT),
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=600,
+            check=False,
+            **run_kwargs,
+        )
+    except subprocess.TimeoutExpired:
+        return jsonify({"error": "Blender rig export timed out after 10 minutes."}), 504
+    except OSError as exc:
+        return jsonify({"error": f"Could not start Blender: {exc}"}), 500
+
+    if completed.returncode != 0:
+        log_lines = ((completed.stdout or "") + "\n" + (completed.stderr or "")).strip().splitlines()
+        return jsonify({
+            "error": f"Blender export failed (exit {completed.returncode}).",
+            "details": "\n".join(log_lines[-20:]),
+        }), 500
+
+    exported = sorted(
+        str(path) for path in Path(output_dir).glob(f"*.{file_format}") if path.is_file()
+    )
+    if not exported:
+        return jsonify({"error": "Blender completed but did not create any rig files."}), 500
+    return jsonify({
+        "ok": True,
+        "format": file_format,
+        "outputDir": output_dir,
+        "files": exported,
+        "manifest": os.path.join(output_dir, "rig_manifest.json"),
+        "blender": blender_bin,
+    })
 
 
 # Players we try in priority order when the frontend asks us to open a
@@ -2276,6 +2738,15 @@ def open_file_native():
         return jsonify({"error": "path is required"}), 400
     if not os.path.isfile(path):
         return jsonify({"error": f"File not found: {path}"}), 404
+    # On Windows, use the file association chosen by the user (Movies & TV,
+    # VLC, etc.) unless an explicit MAMMA_VIDEO_PLAYER override was set.
+    if _IS_WINDOWS and not os.environ.get("MAMMA_VIDEO_PLAYER"):
+        try:
+            os.startfile(path)  # type: ignore[attr-defined]
+        except OSError as e:
+            return jsonify({"error": f"Failed to open file with the Windows default app: {e}"}), 500
+        return jsonify({"ok": True, "pid": None, "path": path, "binary": "windows-default"})
+
     player = _find_native_video_player()
     if not player:
         return jsonify({
@@ -2290,10 +2761,11 @@ def open_file_native():
             [player, path],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            start_new_session=True,
+            **_detached_popen_kwargs(),
         )
     except OSError as e:
         return jsonify({"error": f"Failed to launch {player}: {e}"}), 500
+    _reap_process_async(proc, "native-viewer")
     return jsonify({"ok": True, "pid": proc.pid, "path": path, "binary": player})
 
 
@@ -3057,18 +3529,10 @@ def serve_image_file():
 # Entry point
 # ---------------------------------------------------------------------------
 
-def _reap_children(signum=None, frame=None):
-    """Reap any finished runner subprocess children so they don't pile up
-    as zombies. Flask never calls wait() on the runners we spawn, so each
-    completed task would otherwise leave a <defunct> entry in the process
-    table until the backend itself exits."""
-    try:
-        while True:
-            pid, _ = os.waitpid(-1, os.WNOHANG)
-            if pid <= 0:
-                break
-    except ChildProcessError:
-        pass
+# Child processes are reaped by their owning waiter threads:
+# TaskQueue._wait_and_release for runners and _reap_process_async for
+# detached viewers/downloaders. No SIGCHLD handler is required, which keeps
+# this module importable on native Windows.
 
 
 # ---------------------------------------------------------------------------
@@ -3103,15 +3567,11 @@ if _BUILD_DIR.is_dir():
 # that *must* happen on startup has to live up here.
 # All steps below are idempotent:
 #   * `CREATE TABLE IF NOT EXISTS` for the SQLite schema,
-#   * `signal.signal()` overwrites whatever handler was there.
+#   * the queue coordinator is guarded against Werkzeug's reloader parent.
 # ---------------------------------------------------------------------------
 
 db.initialize_database()
 db.test_database_connection()
-# Auto-reap finished runners on SIGCHLD. SIG_IGN would also work on
-# Linux but interferes with subprocess.Popen.wait() which Werkzeug's
-# auto-reloader relies on; an explicit handler keeps both happy.
-signal.signal(signal.SIGCHLD, _reap_children)
 # Start the task-queue coordinator. Hydrates from DB (any rows still
 # in 'Queued' status from a previous Flask process), then spawns
 # runners one at a time (or N, per the concurrency_limit setting).

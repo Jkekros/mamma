@@ -9,6 +9,7 @@ point_cloud_utils
 wandb
 open3d
 opencv-python-headless
+pillow
 matplotlib
 seaborn
 # Pin: rerun-sdk >=0.24 hard-requires numpy>=2, which conflicts with the
@@ -36,6 +37,7 @@ open_clip_torch
 setuptools
 scikit-image
 imageio-ffmpeg
+decord
 git+https://github.com/facebookresearch/sam2
 git+https://github.com/facebookresearch/sam3
 

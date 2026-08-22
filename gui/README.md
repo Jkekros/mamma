@@ -69,15 +69,16 @@ the preset picker from `configs/examples/` on first launch.
 
 ## UI tour
 
-Five top-level tabs:
+Six top-level tabs:
 
 | Tab | Purpose |
 |---|---|
 | **Home** | Landing page — pipeline overview and shortcuts. |
 | **Captures** | Manage `capture.json` files. Add from an images-root + calibration; edit fields inline; delete with a confirmation that warns when historical tasks reference the capture. |
+| **Calibration** | Build a measured multi-board ground array, use small-board clips or existing intrinsics, solve each camera into one metric world, inspect overlays, and save a MAMMA YAML. Planar and cube targets are also available. See [`docs/CALIBRATION.md`](../docs/CALIBRATION.md). |
 | **Tasks** | Submit new pipeline runs and monitor live progress. The cross-capture **(task × sequence) matrix** is the main view, with status-pill, capture, and free-text filters and a "Latest run only" collapse. Click a cell → side panel with status, log/out/err viewers, **View task config**, **Browse outputs**, and **Stop** for running steps. |
 | **Results** | Browse the filesystem outputs of past runs. Pick a capture → (task / sequence / process) tuple → walk the produced files. |
-| **Database** | Reconcile the SQLite DB with what's on disk. Imports CLI-only runs (those started with `python -m inference run`) into the DB so they show up alongside GUI-submitted ones, and cleans up DB rows whose output dirs are gone. |
+| **Docs** | In-app reference for setup, data, tasks, and output inspection. |
 
 ## Quickstart smoke
 
@@ -224,6 +225,18 @@ bundle is served at `/` from the same origin.
 | `PUT /api/captures/json` `{path, content}` | Overwrite a capture.json with edits. |
 | `DELETE /api/captures/json?path=…` | Remove a capture.json file. The DB row is preserved if tasks reference it. |
 
+### Calibration
+
+| Route | Purpose |
+|---|---|
+| `GET /api/calibration/options` | Target defaults, OpenCV dictionaries, and the default output path. |
+| `POST /api/calibration/videos` `{directory}` | Recursively scan local recordings and return video metadata. |
+| `POST /api/calibration/target-pack` `{target}` | Download printable ground-array, board, or cube files plus their placement manifest. |
+| `POST /api/calibration/jobs` | Start an asynchronous solve with `videos`, `target`, `sampling`, `outputPath`, and either `intrinsicVideos` or `intrinsicCalibrationPath`. |
+| `GET /api/calibration/jobs/<id>` | Poll progress, errors, and per-camera quality results. |
+| `GET /api/calibration/jobs/<id>/preview/<camera>` | Anchor-frame detection and axes overlay. |
+| `GET /api/calibration/jobs/<id>/download` | Download the generated MAMMA YAML. |
+
 ### Tasks
 
 | Route | Purpose |
@@ -264,6 +277,12 @@ bundle is served at `/` from the same origin.
 |---|---|
 | `GET /api/rrd/file.rrd?path=…` | Stream a `.rrd` file inline (with HTTP Range) so the embedded `@rerun-io/web-viewer` can fetch it. |
 | `POST /api/rrd/open` `{path}` | Launch the **native Rerun desktop viewer** via subprocess. Resolution order: `$MAMMA_RERUN_BIN` → `rerun` on `$PATH` → first `rerun` under `~/{miniforge3,mambaforge,miniconda3,anaconda3}/envs/*/bin/`. Install with `pip install rerun-sdk` in any env on the host. |
+
+### Humanoid rig export
+
+| Route | Purpose |
+|---|---|
+| `POST /api/rig/export` `{path, format, fps?}` | Convert every `smplx_params_body_id-*.npz` in a completed `ma_3d` output into a skinned, animated `fbx` or `glb` rig. Files and `rig_manifest.json` are written under `rig_exports/`. Requires Blender. |
 
 ### Sync (Database tab)
 
@@ -326,6 +345,7 @@ gui/
 | `MAMMA_BIND_PORT` | `8000` | Flask bind port. |
 | `MAMMA_DEBUG` | `1` (`dev.sh`), `0` (`prod.sh`) | Flask debug mode (auto-reload + verbose error pages). Only honored by `python app.py` / `dev.sh`; `prod.sh` runs waitress and ignores this. |
 | `MAMMA_RERUN_BIN` | _auto-discovered_ | Absolute path to the `rerun` CLI. When unset, the backend looks on `$PATH` then `~/{miniforge3,mambaforge,miniconda3,anaconda3}/envs/*/bin/rerun`. |
+| `MAMMA_BLENDER_BIN` | _auto-discovered_ | Absolute path to Blender for background FBX/GLB rig export. When unset, the backend searches `$PATH` and standard Windows/macOS/Linux install locations. |
 
 `MAMMA_*` vars used by the pipeline itself (`MAMMA_SMPLX_LOCKHEAD_MODELS`,
 `MAMMA_MA2D_CHECKPOINT`, etc.) are resolved by `inference.env.bootstrap_env()`

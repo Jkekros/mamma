@@ -6,6 +6,11 @@ dependencies:
   - python=3.11
   - pip
   - numpy<2
+  # PyTorch's Windows wheels bundle Intel's libiomp5md.dll. Recent MKL builds
+  # from conda-forge load LLVM's libomp.dll, and using both aborts at runtime
+  # with OMP Error #15. Keep NumPy on OpenBLAS so only PyTorch's OpenMP
+  # runtime enters the process.
+  - libblas=*=*openblas
   # nodejs is here so `npm install` + `npm run dev` for the GUI's Vite
   # frontend work inside the same env that runs the pipeline. Keeps the
   # whole project on one conda env instead of forcing users to manage

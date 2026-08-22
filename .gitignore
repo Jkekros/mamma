@@ -30,11 +30,15 @@ checkpoints/
 
 # User-provided data and model weights live under data/. We ignore the
 # contents but keep the directory structure (any .gitkeep stays tracked),
-# and the bundled download_*.sh helper scripts.
+# and the bundled Unix/Windows download helpers.
 data/**
 !data/.gitkeep
 !data/**/.gitkeep
 !data/download_*.sh
+!data/download_*.bat
+!data/run_download_script.bat
+!data/windows-bin/
+!data/windows-bin/wget
 # Note: data/body_models/downsampled_verts/smplx_512_body_parts.npz is a
 # small (~6 KB) derived asset that ma_3d loads alongside verts_512.pkl.
 # It is force-added (git add -f) because the data/** rule above ignores
@@ -59,6 +63,15 @@ gui/var/
 gui/frontend/build/
 gui/frontend/node_modules/
 gui/backend/__pycache__/
+
+# Local editable dependency/source checkouts created during Windows setup.
+# These are independent Git repositories and must never be vendored here.
+/detectron2/
+/pytorch_sdf/
+/mamma/
+
+# Local Codex collaboration metadata.
+/.agents/
 
 # OS junk.
 .DS_Store

@@ -1,5 +1,11 @@
 import os
-os.environ['PYOPENGL_PLATFORM'] = 'egl'
+import platform
+
+# EGL is the headless backend used by Linux cluster jobs. Windows does not
+# ship an EGL.dll by default, so let PyOpenGL select its native backend there.
+if platform.system() != "Windows":
+    os.environ.setdefault("PYOPENGL_PLATFORM", "egl")
+
 import numpy as np
 import pyrender
 import trimesh

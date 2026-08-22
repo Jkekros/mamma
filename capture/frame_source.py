@@ -71,7 +71,7 @@ class ImageFileSource:
         camera_name: Camera name override. Derived from directory if *None*.
         camera: Optional :class:`Camera` for undistortion. Required when
             ``undistort=True``.
-        undistort: When ``True``, apply Vicon-radial-2 undistortion to
+        undistort: When ``True``, apply the camera's Vicon or OpenCV model to
             every frame returned by :meth:`read_pil` / :meth:`read_rgb`.
             Default ``False`` (frames returned as-is).
     """
@@ -138,7 +138,7 @@ class VideoSource:
         camera_name: Camera name override. Derived from video filename if *None*.
         camera: Optional :class:`Camera` for undistortion. Required when
             ``undistort=True``.
-        undistort: When ``True``, apply Vicon-radial-2 undistortion to
+        undistort: When ``True``, apply the camera's Vicon or OpenCV model to
             every frame returned by :meth:`read_pil` / :meth:`read_rgb`.
             Default ``False``.
     """

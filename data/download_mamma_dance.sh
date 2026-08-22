@@ -331,6 +331,7 @@ download () {
     local sfile="$1"
     local outpath="${OUTPUT_DIR}/${sfile}"
     local remote_sfile="${REMOTE_ROOT}/${sfile}"
+    local download_status=0
 
     if mamma_is_valid_download "$outpath"; then
         echo "  [skip] ${sfile}"
@@ -338,10 +339,12 @@ download () {
     fi
 
     mkdir -p "$(dirname "$outpath")"
-    if wget --post-data "username=$username&password=$password" \
+    wget --post-data "username=$username&password=$password" \
             "${BASE_URL}&sfile=${remote_sfile}" \
             -O "$outpath" \
-            --no-check-certificate --continue --quiet --show-progress 2>&1; then
+            --no-check-certificate --continue --quiet --show-progress 2>&1 || download_status=$?
+
+    if [[ $download_status -eq 0 ]]; then
         if mamma_is_valid_download "$outpath"; then
             echo "  [ok] ${sfile}"
             return 0
@@ -349,6 +352,11 @@ download () {
     fi
 
     rm -f "$outpath"
+    if [[ $download_status -eq 86 ]]; then
+        echo "Error: MAMMA authentication was rejected; stopping before trying more files." >&2
+        echo "Verify your username/password and accept the dataset license at https://mamma.is.tue.mpg.de/." >&2
+        exit 1
+    fi
     echo "  [FAIL] ${sfile}"
     return 1
 }

@@ -1,8 +1,9 @@
-"""Vicon-radial-2 frame undistortion for the inference pipeline.
+"""Frame undistortion for the inference pipeline.
 
-The Vicon distortion model is **not** OpenCV-compatible: it applies a
-radial correction in raw pixel-space coordinates rather than in
-normalized image coords. The math here is ported verbatim from
+``radtan`` and ``opencv_brown`` use OpenCV's normalized Brown-Conrady
+model. ``vicon_radial_2`` is **not** OpenCV-compatible: it applies a radial
+correction in raw pixel-space coordinates rather than in normalized image
+coords. The custom math here is ported verbatim from
 ``capture-hall-toolkit/cameras/utils.py`` (``radial_distortion_correction``
 + ``undistort_image_custom``). See that file for the original Vicon
 reference math.
@@ -30,7 +31,7 @@ import numpy as np
 from .calibration import Camera
 
 
-_CACHE: Dict[Tuple[str, str, int, int], Tuple[np.ndarray, np.ndarray]] = {}
+_CACHE: Dict[Tuple[object, ...], Tuple[np.ndarray, np.ndarray]] = {}
 _CACHE_LOCK = threading.Lock()
 
 
@@ -49,6 +50,18 @@ def _radial_correction(
 
 def _build_maps(camera: Camera) -> Tuple[np.ndarray, np.ndarray]:
     """Build ``cv2.remap``-compatible (map_x, map_y) for one camera."""
+    if camera.distortion_model in {"radtan", "opencv_brown"}:
+        import cv2
+        size = (int(camera.width), int(camera.height))
+        return cv2.initUndistortRectifyMap(
+            camera.intrinsics.astype(np.float64),
+            np.asarray(camera.distortion_coeffs, dtype=np.float64),
+            None,
+            camera.intrinsics.astype(np.float64),
+            size,
+            cv2.CV_32FC1,
+        )
+
     pp_x, pp_y, rad_1, rad_2, rad_3 = camera.distortion_coeffs
     w, h = camera.width, camera.height
     x_coords, y_coords = np.meshgrid(np.arange(w), np.arange(h))
@@ -66,7 +79,13 @@ def _build_maps(camera: Camera) -> Tuple[np.ndarray, np.ndarray]:
 
 def _is_noop(camera: Optional[Camera]) -> bool:
     """True if undistortion would be the identity (zero / missing coeffs)."""
-    if camera is None or camera.distortion_model != "vicon_radial_2":
+    if camera is None:
+        return True
+    if camera.distortion_model in {"radtan", "opencv_brown"}:
+        return not camera.distortion_coeffs or all(
+            float(value) == 0.0 for value in camera.distortion_coeffs
+        )
+    if camera.distortion_model != "vicon_radial_2":
         return True
     if len(camera.distortion_coeffs) < 5:
         return True
@@ -83,6 +102,8 @@ def get_maps(camera: Camera) -> Optional[Tuple[np.ndarray, np.ndarray]]:
         camera.distortion_model,
         int(camera.width),
         int(camera.height),
+        tuple(float(value) for value in camera.intrinsics.reshape(-1)),
+        tuple(float(value) for value in camera.distortion_coeffs),
     )
     with _CACHE_LOCK:
         cached = _CACHE.get(key)

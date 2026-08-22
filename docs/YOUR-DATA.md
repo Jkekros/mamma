@@ -44,13 +44,25 @@ Camera names (`cam_01`, etc.) are yours to choose — they just have to match th
 
 ---
 
-## 2. Author the calibration file
+## 2. Create or author the calibration file
 
-Save it alongside the shipped examples (`configs/examples/calib/<your-dataset>.yaml`) or anywhere on disk you like. Three formats are accepted:
+**GUI from calibration recordings (recommended).** Open the
+**Calibration** tab and use the measured multi-board ground-array workflow. A
+small printable board is recorded close to each camera for intrinsics, then
+several uniquely identified boards are fixed and measured on the ground for
+extrinsics. The ground-array clips do not need common start times while the
+array remains static. Existing matching intrinsics can also be reused. Planar
+and six-face-cube targets remain available for synchronized captures. See the
+[ChArUco calibration guide](CALIBRATION.md) for printing, measuring, recording,
+and quality checks.
+
+**Import/manual.** Save an existing calibration alongside the shipped examples
+(`configs/examples/calib/<your-dataset>.yaml`) or anywhere on disk you like.
+Three formats are accepted:
 
 | Extension       | Format                                                            |
 |-----------------|-------------------------------------------------------------------|
-| `.yaml` / `.yml`| Pinhole + radtan distortion, Hamilton `[w, x, y, z]` quaternion.  |
+| `.yaml` / `.yml`| Pinhole + radtan/OpenCV Brown distortion, Hamilton `[w, x, y, z]` quaternion.  |
 | `.xcp`          | Vicon export (5-parameter Vicon radial distortion).               |
 | `.json`         | OpenCV-style: 3×3 intrinsics + 3×4 extrinsics + 5-param distortion. |
 
@@ -60,9 +72,9 @@ Minimal YAML (one block per camera):
 cameras:
   cam_01:
     camera_model: pinhole
-    distortion_model: radtan         # or vicon_radial_2 for Vicon exports
+    distortion_model: opencv_brown   # or radtan / vicon_radial_2
     intrinsics: [fx, fy, cx, cy]
-    distortion_coeffs: [k1, k2, p1, p2, k3]
+    distortion_coeffs: [k1, k2, p1, p2, k3]     # radtan uses the first 4
     resolution: [width, height]
     translation: [tx, ty, tz]                  # in metres
     rotation_quaternion: [w, x, y, z]          # Hamilton convention

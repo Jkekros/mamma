@@ -9,6 +9,9 @@ Schema (single rig per file, this iteration)::
         distortion_model: radtan
         distortion_coeffs: [k1, k2, p1, p2]     # Brown-Conrady radial-tangential
         # ...or:
+        distortion_model: opencv_brown
+        distortion_coeffs: [k1, k2, p1, p2, k3] # OpenCV Brown-Conrady
+        # ...or:
         distortion_model: vicon_radial_2
         distortion_coeffs: [pp_x, pp_y, rad_1, rad_2, rad_3]  # Vicon XCP format
         intrinsics: [fx, fy, cx, cy]            # pixels
@@ -111,12 +114,15 @@ def _parse_camera(
     distortion_model = cam["distortion_model"]
     if distortion_model == "radtan":
         n_dist, dist_label = 4, "[k1,k2,p1,p2] for radtan"
+    elif distortion_model == "opencv_brown":
+        n_dist, dist_label = 5, "[k1,k2,p1,p2,k3] for opencv_brown"
     elif distortion_model == "vicon_radial_2":
         n_dist, dist_label = 5, "[pp_x,pp_y,rad_1,rad_2,rad_3] for vicon_radial_2"
     else:
         errors.append(
             f"cameras.{cam_name}.distortion_model: must be one of "
-            f"['radtan', 'vicon_radial_2'], got {distortion_model!r}"
+            f"['radtan', 'opencv_brown', 'vicon_radial_2'], "
+            f"got {distortion_model!r}"
         )
         n_dist, dist_label = 4, ""
 

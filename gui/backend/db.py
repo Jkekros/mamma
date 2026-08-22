@@ -1320,6 +1320,32 @@ def get_task_by_id(task_id):
         }
 
 
+def get_task_console_info(task_id):
+    """Return only the fields needed to resolve a task's runner log."""
+    with create_connection() as conn:
+        cur = conn.cursor()
+        cur.execute(
+            """SELECT task_json_path, output_path
+               FROM tasks WHERE task_id = ?""",
+            (task_id,),
+        )
+        row = cur.fetchone()
+        return dict(row) if row else None
+
+
+def get_process_console_path(task_id, process_id, stream):
+    """Resolve a process stdout/stderr path while enforcing task ownership."""
+    column = "out_file" if stream == "stdout" else "err_file"
+    with create_connection() as conn:
+        cur = conn.cursor()
+        cur.execute(
+            f"SELECT {column} AS path FROM processes WHERE task_id = ? AND process_id = ?",
+            (task_id, process_id),
+        )
+        row = cur.fetchone()
+        return row["path"] if row else None
+
+
 def get_all_tasks_with_processes():
     with create_connection() as conn:
         cur = conn.cursor()

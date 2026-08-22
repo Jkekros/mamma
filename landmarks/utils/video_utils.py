@@ -1,5 +1,8 @@
 import glob
 import os
+import tempfile
+
+import imageio_ffmpeg
 
 
 def create_video_from_images(images_folder, output_path, img_format="img_%04d.jpg"):
@@ -12,8 +15,6 @@ def create_video_from_images(images_folder, output_path, img_format="img_%04d.jp
     """
     import subprocess
 
-    input_path = os.path.join(images_folder, img_format)
-
     # Skip the call entirely when there are no input frames on disk —
     # otherwise ffmpeg returns rc=1 and the bare except below would
     # mask a benign "preview was disabled" condition as an "error".
@@ -21,13 +22,31 @@ def create_video_from_images(images_folder, output_path, img_format="img_%04d.jp
         images_folder,
         img_format.replace("%04d", "*"),
     )
-    if not glob.glob(sample_glob):
+    frame_paths = sorted(glob.glob(sample_glob))
+    if not frame_paths:
         return False
 
+    # Saved preview frames retain their source frame numbers (0, 20, 40, ...),
+    # so the image2 ``%04d`` demuxer would stop at the first numbering gap.
+    # A concat manifest lets ffmpeg consume the frames in sorted order instead.
+    with tempfile.NamedTemporaryFile(
+        mode="w", suffix=".ffconcat", dir=images_folder,
+        encoding="utf-8", delete=False,
+    ) as manifest:
+        manifest_path = manifest.name
+        manifest.write("ffconcat version 1.0\n")
+        for frame_path in frame_paths:
+            escaped_path = os.path.abspath(frame_path).replace("\\", "/").replace("'", "'\\''")
+            manifest.write(f"file '{escaped_path}'\n")
+            manifest.write("duration 0.0333333333\n")
+        # Repeat the last entry so the concat demuxer honors its duration.
+        manifest.write(f"file '{escaped_path}'\n")
+
     ffmpeg_command = [
-        "/usr/bin/ffmpeg",
-        "-framerate", "30",
-        "-i", input_path,
+        imageio_ffmpeg.get_ffmpeg_exe(),
+        "-f", "concat",
+        "-safe", "0",
+        "-i", manifest_path,
         "-vf", "scale=iw:ih",
         "-c:v", "libx264",
         "-crf", "23",
@@ -50,3 +69,11 @@ def create_video_from_images(images_folder, output_path, img_format="img_%04d.jp
             + "\n  ".join(stderr_tail)
         )
         return False
+    except OSError as e:
+        print(f"Could not start ffmpeg while creating {output_path!r}: {e}")
+        return False
+    finally:
+        try:
+            os.remove(manifest_path)
+        except OSError:
+            pass

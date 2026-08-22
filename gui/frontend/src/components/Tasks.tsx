@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Plus, ArrowLeft, Activity, Upload } from 'lucide-react';
+import { Plus, ArrowLeft, Activity, Upload, TerminalSquare } from 'lucide-react';
 import { toast } from 'sonner';
 import { ProcessTable, MatrixCell, ALL_STEPS, buildProcessRows } from './ProcessTable';
 import { PipelineOverview } from './PipelineOverview';
@@ -9,6 +9,7 @@ import { RunModeBadge } from './RunModeBadge';
 import { ImportPreviousRunModal } from './ImportPreviousRunModal';
 import { useTaskPolling } from './shared/useTaskPolling';
 import { formatTaskId } from './shared/formatTaskId';
+import { LiveTaskConsole, ConsoleTaskOption } from './LiveTaskConsole';
 
 interface HistoryProcess {
   processId: string;
@@ -76,6 +77,9 @@ interface Props {
 export function Tasks({ onSubmitted, onBrowseOutputs, initialSubView }: Props) {
   const [subView, setSubView] = useState<'list' | 'submit'>(initialSubView ?? 'list');
   const [importOpen, setImportOpen] = useState(false);
+  const [consoleCollapsed, setConsoleCollapsed] = useState(false);
+  const [consoleTaskId, setConsoleTaskId] = useState<string | null>(null);
+  const [consoleStreamId, setConsoleStreamId] = useState('runner');
 
   // Live polling of /api/processes/active so cells update while runs are in flight.
   const { data: activeData } = useTaskPolling<ActiveTask[]>('/api/processes/active', { intervalMs: 2000 });
@@ -110,6 +114,49 @@ export function Tasks({ onSubmitted, onBrowseOutputs, initialSubView }: Props) {
       return { ...h, sequences: Object.entries(seqMap).map(([seqName, processes]) => ({ seqName, processes })) };
     });
   }, [historyData, activeData]);
+
+  const consoleTasks = useMemo<ConsoleTaskOption[]>(() => {
+    const activeIds = new Set((activeData ?? []).map(task => task.taskId));
+    return allRuns.map(task => {
+      const streams: ConsoleTaskOption['streams'] = [{
+        id: 'runner', label: 'Runner · combined status', kind: 'runner',
+      }];
+      for (const sequence of task.sequences) {
+        for (const process of sequence.processes) {
+          const base = `${process.processType} · ${sequence.seqName}`;
+          if (process.outFile) streams.push({
+            id: `${process.processId}:stdout`,
+            label: `${base} · stdout`,
+            kind: 'stdout',
+            processId: process.processId,
+          });
+          if (process.errFile) streams.push({
+            id: `${process.processId}:stderr`,
+            label: `${base} · stderr`,
+            kind: 'stderr',
+            processId: process.processId,
+          });
+        }
+      }
+      return {
+        taskId: task.taskId,
+        captureName: task.captureName,
+        active: activeIds.has(task.taskId),
+        streams,
+      };
+    });
+  }, [allRuns, activeData]);
+
+  useEffect(() => {
+    if (consoleTaskId && consoleTasks.some(task => task.taskId === consoleTaskId)) return;
+    const preferred = consoleTasks.find(task => task.active) ?? consoleTasks[0];
+    setConsoleTaskId(preferred?.taskId ?? null);
+  }, [consoleTaskId, consoleTasks]);
+
+  useEffect(() => {
+    const task = consoleTasks.find(option => option.taskId === consoleTaskId);
+    if (!task?.streams.some(stream => stream.id === consoleStreamId)) setConsoleStreamId('runner');
+  }, [consoleTaskId, consoleStreamId, consoleTasks]);
 
   // Flatten into per-(task, seq) rows for the table; carry captureName +
   // captureJsonPath so the dropdown filter can key on the precise source.
@@ -285,6 +332,14 @@ export function Tasks({ onSubmitted, onBrowseOutputs, initialSubView }: Props) {
             </div>
             <RunModeBadge />
             <button
+              onClick={() => setConsoleCollapsed(value => !value)}
+              className="inline-flex items-center gap-1.5 px-3 py-2 bg-surface-2 border border-border text-foreground-muted hover:text-foreground hover:border-border-strong rounded-md text-sm transition-colors"
+              title="Show or hide live task output"
+            >
+              <TerminalSquare className="w-4 h-4" />
+              Console
+            </button>
+            <button
               onClick={() => setImportOpen(true)}
               title="Register pipeline runs that completed outside the GUI (e.g. via the terminal)."
               className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-surface-2 border border-border text-foreground-muted hover:text-foreground hover:border-border-strong rounded-md text-sm font-medium transition-colors"
@@ -307,10 +362,28 @@ export function Tasks({ onSubmitted, onBrowseOutputs, initialSubView }: Props) {
           onMutated={refreshHistory}
         />
 
+        <LiveTaskConsole
+          tasks={consoleTasks}
+          selectedTaskId={consoleTaskId}
+          onSelectTask={setConsoleTaskId}
+          selectedStreamId={consoleStreamId}
+          onSelectStream={setConsoleStreamId}
+          collapsed={consoleCollapsed}
+          onToggleCollapsed={() => setConsoleCollapsed(value => !value)}
+        />
+
         <ProcessTable
           rows={tableData.rows}
           steps={tableData.steps}
-          onCellClick={(row, stepName, cell) =>
+          onCellClick={(row, stepName, cell) => {
+            setConsoleTaskId(row.taskId);
+            setConsoleStreamId(
+              cell?.errFile && /failed|error/i.test(cell.status)
+                ? `${cell.processId}:stderr`
+                : cell?.outFile
+                  ? `${cell.processId}:stdout`
+                  : 'runner',
+            );
             setSelectedCell({
               taskId: row.taskId,
               seqName: row.seqName,
@@ -318,8 +391,8 @@ export function Tasks({ onSubmitted, onBrowseOutputs, initialSubView }: Props) {
               captureName: row.captureName,
               captureJsonPath: row.captureJsonPath,
               cell,
-            })
-          }
+            });
+          }}
           selected={selectedCell ? {
             taskId: selectedCell.taskId, seqName: selectedCell.seqName, stepName: selectedCell.stepName,
           } : null}

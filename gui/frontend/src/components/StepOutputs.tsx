@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowLeft, Folder, FileVideo, FileImage, File, Sparkles, Globe, Monitor, ChevronDown, ChevronRight, FileCode2, Database, FileJson, Sheet, FileText } from 'lucide-react';
+import { ArrowLeft, Folder, FileVideo, FileImage, File, Sparkles, Globe, Monitor, ChevronDown, ChevronRight, FileCode2, Database, FileJson, Sheet, FileText, Box, Download, LoaderCircle } from 'lucide-react';
+import { toast } from 'sonner';
 import { stepLabel } from './shared/stepLabels';
 import { FileRowsSkeleton } from './shared/Skeleton';
 
@@ -66,6 +67,9 @@ export function StepOutputs({
   const [entries, setEntries] = useState<{ dirs: DirEntry[]; files: FileEntry[] } | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [rigFormat, setRigFormat] = useState<'fbx' | 'glb'>('fbx');
+  const [exportingRig, setExportingRig] = useState(false);
+  const [refreshVersion, setRefreshVersion] = useState(0);
   const sectionRef = useRef<HTMLDivElement | null>(null);
 
   // Reset back to the step's root when the surrounding selection (task /
@@ -102,7 +106,43 @@ export function StepOutputs({
       })
       .finally(() => setLoading(false));
     return () => controller.abort();
-  }, [relPath, open]);
+  }, [relPath, open, refreshVersion]);
+
+  const exportRig = async () => {
+    if (!baseRelPath || exportingRig) return;
+    setExportingRig(true);
+    try {
+      const response = await fetch('/api/rig/export', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path: baseRelPath, format: rigFormat, fps: 30 }),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        const details = data.details ? `\n${data.details}` : '';
+        throw new Error(`${data.error || `Export failed (${response.status})`}${details}`);
+      }
+      const count = Array.isArray(data.files) ? data.files.length : 0;
+      toast.success(`Exported ${count} animated ${rigFormat.toUpperCase()} rig${count === 1 ? '' : 's'}.`);
+      setOpen(true);
+      setRelPath(`${baseRelPath}/rig_exports`);
+      setRefreshVersion(version => version + 1);
+    } catch (exportError) {
+      console.error(exportError);
+      toast.error(exportError instanceof Error ? exportError.message : 'Rig export failed.');
+    } finally {
+      setExportingRig(false);
+    }
+  };
+
+  const downloadFile = (path: string) => {
+    const link = document.createElement('a');
+    link.href = `/api/files/download?path=${encodeURIComponent(path)}`;
+    link.rel = 'noopener';
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+  };
 
   const breadcrumbs = useMemo(() => {
     if (!baseRelPath || !relPath) return [];
@@ -132,20 +172,46 @@ export function StepOutputs({
     <div ref={sectionRef} className="bg-background border border-border-subtle rounded-lg overflow-hidden">
       {/* Step header — clickable to collapse/expand. The label uses the
           same stepLabel() helper as the matrix so naming stays consistent. */}
-      <button
-        type="button"
-        onClick={() => setOpen(o => !o)}
-        className="w-full flex items-center gap-2 px-3 py-2 bg-surface-1 border-b border-border-subtle text-left hover:bg-surface-2/60 transition-colors"
-      >
-        {open ? <ChevronDown className="w-4 h-4 text-foreground-muted" /> : <ChevronRight className="w-4 h-4 text-foreground-muted" />}
-        <span className="text-foreground text-sm font-medium">{stepLabel(step)}</span>
-        <span className="text-foreground-faint text-xs font-mono">({step})</span>
-        {open && fileCount !== null && (
-          <span className="ml-auto text-foreground-subtle text-xs">
-            {fileCount === 0 ? 'empty' : `${fileCount} item${fileCount === 1 ? '' : 's'}`}
-          </span>
+      <div className="w-full flex items-center bg-surface-1 border-b border-border-subtle">
+        <button
+          type="button"
+          onClick={() => setOpen(o => !o)}
+          className="min-w-0 flex-1 flex items-center gap-2 px-3 py-2 text-left hover:bg-surface-2/60 transition-colors"
+        >
+          {open ? <ChevronDown className="w-4 h-4 text-foreground-muted" /> : <ChevronRight className="w-4 h-4 text-foreground-muted" />}
+          <span className="text-foreground text-sm font-medium">{stepLabel(step)}</span>
+          <span className="text-foreground-faint text-xs font-mono">({step})</span>
+          {open && fileCount !== null && (
+            <span className="ml-auto text-foreground-subtle text-xs">
+              {fileCount === 0 ? 'empty' : `${fileCount} item${fileCount === 1 ? '' : 's'}`}
+            </span>
+          )}
+        </button>
+        {step === 'ma_3d' && (
+          <div className="flex items-center gap-1.5 pr-2 pl-2 border-l border-border-subtle">
+            <select
+              value={rigFormat}
+              onChange={event => setRigFormat(event.target.value as 'fbx' | 'glb')}
+              disabled={exportingRig || !baseRelPath}
+              aria-label="Rig export format"
+              className="h-7 bg-surface-2 border border-border rounded-md px-1.5 text-foreground-muted text-xs focus:outline-none focus:border-primary/60 disabled:opacity-50"
+            >
+              <option value="fbx">FBX</option>
+              <option value="glb">GLB</option>
+            </select>
+            <button
+              type="button"
+              onClick={exportRig}
+              disabled={exportingRig || !baseRelPath}
+              className="inline-flex items-center gap-1.5 h-7 px-2.5 rounded-md bg-primary-muted text-primary text-xs font-medium hover:bg-primary-muted-strong transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+              title="Export each SMPL-X person as a skinned, animated humanoid rig"
+            >
+              {exportingRig ? <LoaderCircle className="w-3.5 h-3.5 animate-spin" /> : <Box className="w-3.5 h-3.5" />}
+              {exportingRig ? 'Exporting…' : 'Export rig'}
+            </button>
+          </div>
         )}
-      </button>
+      </div>
 
       {open && (
         <>
@@ -220,6 +286,7 @@ export function StepOutputs({
                   const isCsv = lower.endsWith('.csv') || lower.endsWith('.tsv');
                   const isYaml = lower.endsWith('.yaml') || lower.endsWith('.yml');
                   const isText = isJson || isCsv || isYaml;
+                  const isRig = lower.endsWith('.fbx') || lower.endsWith('.glb');
                   const filePath = `${relPath}/${file.name}`;
 
                   if (isRrd) {
@@ -262,7 +329,7 @@ export function StepOutputs({
                     );
                   }
 
-                  const isActionable = isMP4 || isImage || isHtml || isNpz || isText;
+                  const isActionable = isMP4 || isImage || isHtml || isNpz || isText || isRig;
                   return (
                     <button
                       key={file.name}
@@ -273,6 +340,7 @@ export function StepOutputs({
                         else if (isHtml) onOpenHtml(filePath, file.name);
                         else if (isNpz) onOpenNpz(filePath, file.name);
                         else if (isText) onOpenText(filePath, file.name);
+                        else if (isRig) downloadFile(filePath);
                       }}
                       disabled={!isActionable}
                       className={`w-full flex items-center gap-3 px-4 py-1.5 text-left transition-colors ${
@@ -287,13 +355,15 @@ export function StepOutputs({
                       {!isMP4 && !isImage && !isHtml && !isNpz && isJson && <FileJson className="w-4 h-4 text-foreground-muted shrink-0" />}
                       {!isMP4 && !isImage && !isHtml && !isNpz && !isJson && isCsv && <Sheet className="w-4 h-4 text-foreground-muted shrink-0" />}
                       {!isMP4 && !isImage && !isHtml && !isNpz && !isJson && !isCsv && isYaml && <FileText className="w-4 h-4 text-foreground-muted shrink-0" />}
-                      {!isMP4 && !isImage && !isHtml && !isNpz && !isText && <File className="w-4 h-4 text-foreground-faint shrink-0" />}
+                      {!isMP4 && !isImage && !isHtml && !isNpz && !isText && isRig && <Box className="w-4 h-4 text-primary shrink-0" />}
+                      {!isMP4 && !isImage && !isHtml && !isNpz && !isText && !isRig && <File className="w-4 h-4 text-foreground-faint shrink-0" />}
                       <div className="min-w-0 flex-1 flex items-center gap-3">
                         <span className={`min-w-0 break-all text-sm font-mono leading-snug ${isActionable ? 'text-foreground' : 'text-foreground-subtle'}`}>
                           {file.name}
                         </span>
                         <span className="shrink-0 text-foreground-subtle text-xs font-mono tabular-nums">{formatSize(file.size)}</span>
                       </div>
+                      {isRig && <Download className="w-3.5 h-3.5 text-foreground-muted shrink-0" />}
                     </button>
                   );
                 })}

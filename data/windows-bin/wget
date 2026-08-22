@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# Minimal wget compatibility wrapper for the options used by data/download_*.sh.
+# Windows includes curl.exe, while Git for Windows does not include wget.
+set -e
+
+output=""
+post_data=""
+url=""
+resume=0
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -O)
+            [[ $# -ge 2 ]] || { echo "wget shim: -O needs a file" >&2; exit 2; }
+            output="$2"
+            shift 2
+            ;;
+        --post-data)
+            [[ $# -ge 2 ]] || { echo "wget shim: --post-data needs a value" >&2; exit 2; }
+            post_data="$2"
+            shift 2
+            ;;
+        --post-data=*) post_data="${1#*=}"; shift ;;
+        -c|--continue) resume=1; shift ;;
+        --no-check-certificate|--quiet|--show-progress) shift ;;
+        --*) echo "wget shim: unsupported option: $1" >&2; exit 2 ;;
+        *)
+            [[ -z "$url" ]] || { echo "wget shim: unexpected argument: $1" >&2; exit 2; }
+            url="$1"
+            shift
+            ;;
+    esac
+done
+
+[[ -n "$url" ]] || { echo "wget shim: URL is required" >&2; exit 2; }
+[[ -n "$output" ]] || { echo "wget shim: -O output file is required" >&2; exit 2; }
+
+args=(--location --fail --insecure --progress-bar --output "$output" --write-out '%{http_code}')
+[[ $resume -eq 1 ]] && args+=(--continue-at -)
+[[ -n "$post_data" ]] && args+=(--data "$post_data")
+
+set +e
+http_code=$(curl.exe "${args[@]}" "$url")
+curl_status=$?
+set -e
+
+if [[ "$http_code" == "401" || "$http_code" == "403" ]]; then
+    echo >&2
+    echo "Authentication rejected by the download server (HTTP $http_code)." >&2
+    exit 86
+fi
+
+exit "$curl_status"

@@ -9,6 +9,7 @@ scikit-learn
 seaborn
 pyyaml
 imageio-ffmpeg
+decord
 
 # Optional: SAM3 backend (requires setuptools<81 and HuggingFace login)
 # pip install "setuptools<81"

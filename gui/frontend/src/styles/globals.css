@@ -13,6 +13,10 @@
 
 @custom-variant dark (&:is(.dark *));
 
+@utility console-control {
+  @apply inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs text-foreground-muted transition-colors hover:bg-surface-2 hover:text-foreground disabled:cursor-not-allowed disabled:opacity-35;
+}
+
 :root {
   --font-size: 16px;
   --font-weight-normal: 400;

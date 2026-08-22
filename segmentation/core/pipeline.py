@@ -11,10 +11,16 @@ import matplotlib.pyplot as plt
 import tqdm
 
 import cv2
+_opencv_imread = cv2.imread
 from ultralytics import YOLO
+# Ultralytics replaces ``cv2.imread`` process-wide with a wrapper that keeps a
+# singleton channel for grayscale images. Downstream mask consumers expect
+# OpenCV's native ``(H, W)`` result for ``IMREAD_GRAYSCALE``.
+cv2.imread = _opencv_imread
 import open_clip
 
 from core.logging import logger
+from core.mask_store import MaskStore
 from core.predictor_factory import build_video_predictor
 from core.frame_source import ImageFileSource, VideoSource, frame_source_from_cam_data
 from utils.drawing import show_box, show_mask_cv2
@@ -103,6 +109,8 @@ DEFAULT_ASSIGNMENT_CONFIG = {
         "propagate_reverse": True,
     },
     "exports": {
+        "debug_crop_summary": False,
+        "debug_full_masks_npy": False,
         "export_masked_outputs_mp4": True,
         "masked_outputs_fps": 30.0,
         "remove_masked_outputs_images": True,
@@ -282,43 +290,41 @@ class SegmentMultipleFrames:
         return False
 
     def run_propagation(self, inference_state, cam_name="", image_size=None):
-        # run propagation throughout the video and collect the results in a dict
-        video_segments = {}  # video_segments contains the per-frame segmentation results
+        # Spill every propagated frame immediately. A full in-memory dict can
+        # consume several GB per camera for long 1080p multi-person clips.
+        video_segments = MaskStore()
         self._log_info("Starting SAM propagation: forward pass.")
-        with torch.inference_mode():
-            for frame_idx, out_obj_ids, out_mask_logits in self.predictor.propagate_in_video(inference_state, reverse=False):
-                video_segments[frame_idx] = {
-                    out_obj_id: (out_mask_logits[i] > 0.0).cpu().numpy()
-                    for i, out_obj_id in enumerate(out_obj_ids)
-                }
-
-            sam_cfg = self.assignment_config.get("sam")
-            if sam_cfg is None:
-                sam_cfg = self.assignment_config.get("sam2", {})
-                if sam_cfg:
-                    self._log_warn("Config key 'sam2' is deprecated; use 'sam' instead.")
-            if bool(sam_cfg.get("propagate_reverse", True)):
-                # run propagation backwards as the annotation can be in the middle of the video
-                self._log_info("Starting SAM propagation: backward pass.")
-                for frame_idx, out_obj_ids, out_mask_logits in self.predictor.propagate_in_video(inference_state, reverse=True):
-                    video_segments[frame_idx] = {
+        try:
+            with torch.inference_mode():
+                for frame_idx, out_obj_ids, out_mask_logits in self.predictor.propagate_in_video(inference_state, reverse=False):
+                    video_segments.set_frame(frame_idx, {
                         out_obj_id: (out_mask_logits[i] > 0.0).cpu().numpy()
                         for i, out_obj_id in enumerate(out_obj_ids)
-                    }
-        video_segments = dict(sorted(video_segments.items()))
+                    })
+
+                sam_cfg = self.assignment_config.get("sam")
+                if sam_cfg is None:
+                    sam_cfg = self.assignment_config.get("sam2", {})
+                    if sam_cfg:
+                        self._log_warn("Config key 'sam2' is deprecated; use 'sam' instead.")
+                if bool(sam_cfg.get("propagate_reverse", True)):
+                    # Reverse results intentionally overwrite the same frame,
+                    # matching the former dict implementation.
+                    self._log_info("Starting SAM propagation: backward pass.")
+                    for frame_idx, out_obj_ids, out_mask_logits in self.predictor.propagate_in_video(inference_state, reverse=True):
+                        video_segments.set_frame(frame_idx, {
+                            out_obj_id: (out_mask_logits[i] > 0.0).cpu().numpy()
+                            for i, out_obj_id in enumerate(out_obj_ids)
+                        })
+        except Exception:
+            video_segments.close()
+            raise
 
         # Unified post-processing: merge duplicate tracklets + discard tiny ones.
-        # Infer image_size from propagated masks if not provided.
-        if image_size is None and video_segments:
-            first_seg = next(iter(video_segments.values()))
-            if first_seg:
-                first_mask = next(iter(first_seg.values()))
-                m = first_mask[0] if first_mask.ndim == 3 else first_mask
-                image_size = (m.shape[1], m.shape[0])  # (W, H)
+        if image_size is None:
+            image_size = video_segments.image_size()
 
-        detected_ids = sorted(set(
-            oid for seg in video_segments.values() for oid in seg
-        ))
+        detected_ids = video_segments.all_obj_ids()
         video_segments, detected_ids = self._postprocess_tracklets(
             cam_name or "SAM", video_segments, detected_ids, image_size=image_size,
         )
@@ -384,23 +390,55 @@ class SegmentMultipleFrames:
 
     def _build_sanitized_video_dir(self, src_video_dir, frame_names, output_path):
         """
-        Build a local sanitized copy of frames for SAM2 loading.
+        Build a local sanitized copy of frames for SAM loading.
+
+        ``src_video_dir`` may be either an image directory or an MP4. For an
+        MP4, frames are read through the active FrameSource (OpenCV-backed),
+        which is also the fallback when SAM's optional ``decord`` dependency
+        is unavailable. This avoids treating ``video.mp4`` as a directory.
+
         If a frame is unreadable, replace it with the nearest valid frame to keep indices stable.
         """
         sanitized_dir = os.path.join(output_path, "_sam2_sanitized_frames")
         os.makedirs(sanitized_dir, exist_ok=True)
 
+        source_is_directory = os.path.isdir(src_video_dir)
+        frame_source = getattr(self, "_current_frames", None)
+        if not source_is_directory:
+            if frame_source is None:
+                raise RuntimeError(
+                    f"Cannot extract fallback frames from '{src_video_dir}': "
+                    "no active FrameSource is configured."
+                )
+            if len(frame_source) < len(frame_names):
+                raise RuntimeError(
+                    f"Cannot extract {len(frame_names)} fallback frames from "
+                    f"a FrameSource containing only {len(frame_source)} frames."
+                )
+
         replaced = 0
         prev_good = None
         next_cache = {}
+
+        def _read_frame(frame_idx):
+            if source_is_directory:
+                return self._load_rgb_image_safe(
+                    os.path.join(src_video_dir, frame_names[frame_idx])
+                )
+            try:
+                return np.asarray(frame_source.read_rgb(frame_idx), dtype=np.uint8)
+            except Exception as exc:
+                self._log_warn(
+                    f"Failed to decode frame {frame_idx} from '{src_video_dir}': {exc}"
+                )
+                return None
 
         def _next_valid_from(start_idx):
             if start_idx in next_cache:
                 return next_cache[start_idx]
             out = None
             for jj in range(start_idx, len(frame_names)):
-                cand = os.path.join(src_video_dir, frame_names[jj])
-                arr = self._load_rgb_image_safe(cand)
+                arr = _read_frame(jj)
                 if arr is not None:
                     out = arr
                     break
@@ -408,10 +446,10 @@ class SegmentMultipleFrames:
             return out
 
         for i, name in enumerate(frame_names):
-            src = os.path.join(src_video_dir, name)
+            src = os.path.join(src_video_dir, name) if source_is_directory else f"{src_video_dir} frame {i}"
             dst = os.path.join(sanitized_dir, name)
 
-            img_rgb = self._load_rgb_image_safe(src)
+            img_rgb = _read_frame(i)
             if img_rgb is None:
                 img_rgb = prev_good if prev_good is not None else _next_valid_from(i + 1)
                 if img_rgb is None:
@@ -434,7 +472,7 @@ class SegmentMultipleFrames:
                     raise RuntimeError(f"Failed to write sanitized frame '{dst}'.")
 
         self._log_warn(
-            f"Built sanitized frame directory for SAM2 at '{sanitized_dir}'. "
+            f"Built sanitized frame directory for SAM at '{sanitized_dir}'. "
             f"Recovered/replaced unreadable frames: {replaced}."
         )
         return sanitized_dir, replaced
@@ -448,7 +486,8 @@ class SegmentMultipleFrames:
 
         Fallback chain:
           1. Try init_state with the given path (directory or MP4)
-          2. If it fails and frame images exist, retry with a sanitized local copy
+          2. Retry with a sanitized local frame directory. Image sources are
+             copied; MP4 sources are decoded through the active FrameSource.
         """
         try:
             state = self.predictor.init_state(video_path=video_dir)
@@ -975,10 +1014,19 @@ class SegmentMultipleFrames:
 
     def _reference_point_from_mask_data(self, obj_data, frame_idx):
         frames = np.asarray(obj_data.get("frame", []), dtype=np.int32)
-        masks = obj_data.get("mask", [])
-        if frames.size == 0 or len(masks) == 0:
+        if frames.size == 0:
             return None
         nearest = int(np.argmin(np.abs(frames - int(frame_idx))))
+
+        centroids = obj_data.get("centroid_xy", [])
+        if nearest < len(centroids) and centroids[nearest] is not None:
+            point = np.asarray(centroids[nearest], dtype=np.float64).reshape(-1)
+            if point.size >= 2 and np.isfinite(point[:2]).all():
+                return np.array([point[0], point[1], 1.0], dtype=np.float64)
+
+        masks = obj_data.get("mask", [])
+        if nearest >= len(masks):
+            return None
         mask = np.asarray(masks[nearest])
         return self._mask_centroid_xy1(mask)
 
@@ -1368,15 +1416,12 @@ class SegmentMultipleFrames:
 
 
     def save_images_from_video(self, inference_state, video_segments, obj_ids, output_path, vis_frame_stride = 10):
+        obj_ids = list(obj_ids)
         save_masks = {obj_id: {"img": [], "mask": [], "frame": [], "iou": [], "bbox": []} for obj_id in obj_ids}
-        images = inference_state['images'].detach().cpu() # Tensor of size (N, 3, H, W)
+        images = inference_state['images']  # Tensor of size (N, 3, H, W)
         w_original = inference_state['video_width']
         h_original = inference_state['video_height']
-
-        images = images * self.img_std_sam + self.img_mean_sam  # Unnormalize
-        images = torch.clamp(images, 0, 1)  # Clamp to [0, 1]
-        images = (images.permute(0, 2, 3, 1).cpu().numpy() * 255).astype(np.uint8)  # Convert to (N, H, W, 3)
-        n_frames = len(images)
+        n_frames = int(images.shape[0])
         export_cfg = self.assignment_config.get("exports", {})
         skip_overlays = bool(export_cfg.get("skip_masked_outputs", False))
 
@@ -1390,21 +1435,31 @@ class SegmentMultipleFrames:
             f"Saving propagated masks{'' if skip_overlays else ' and overlays'} to '{output_path}' "
             f"(frames={n_frames}, obj_ids={list(obj_ids)}, vis_stride={vis_frame_stride})."
         )
-        from concurrent.futures import ThreadPoolExecutor
-        import threading
-        save_masks_lock = threading.Lock()
+        mean = self.img_mean_sam
+        std = self.img_std_sam
+        if mean.ndim == 4:
+            mean = mean[0]
+        if std.ndim == 4:
+            std = std[0]
+
+        def _decode_frame(frame_idx):
+            # Move only one SAM frame to host memory. The old whole-video
+            # detach/copy was the other major source of multi-GB RAM spikes.
+            image = images[frame_idx].detach().cpu()
+            image = torch.clamp(image * std.cpu() + mean.cpu(), 0, 1)
+            return (image.permute(1, 2, 0).numpy() * 255).astype(np.uint8)
 
         def _process_frame(frame_idx):
             if frame_idx not in video_segments:
                 return
-            image = images[frame_idx]
+            image = _decode_frame(frame_idx)
             image = cv2.resize(image, (w_original, h_original))
             masked_img = image.copy() if not skip_overlays else None
             frame_samples = []
 
             for out_obj_id, out_mask in video_segments[frame_idx].items():
                 mask = out_mask[0] if out_mask.ndim == 3 else out_mask
-                mask_bw = (mask * 255).astype(np.uint8)
+                mask_bw = (mask > 0).astype(np.uint8) * 255
                 if frame_idx % vis_frame_stride == 0:
                     frame_samples.append((out_obj_id, image, mask_bw, frame_idx))
                 if not skip_overlays:
@@ -1416,18 +1471,17 @@ class SegmentMultipleFrames:
                 cv2.imwrite(os.path.join(masked_outputs, f"frame_{frame_idx:04d}.jpg"),
                             cv2.resize(np.clip(masked_img, 0, 255).astype(np.uint8)[:, :, ::-1], (max(1, w_original//4), max(1, h_original//4))))
 
-            if frame_samples:
-                with save_masks_lock:
-                    for out_obj_id, img, mask_bw, fidx in frame_samples:
-                        save_masks[out_obj_id]["img"].append(img)
-                        save_masks[out_obj_id]["mask"].append(mask_bw)
-                        save_masks[out_obj_id]["frame"].append(fidx)
+            for out_obj_id, img, mask_bw, fidx in frame_samples:
+                if out_obj_id not in save_masks:
+                    continue
+                save_masks[out_obj_id]["img"].append(img)
+                save_masks[out_obj_id]["mask"].append(mask_bw)
+                save_masks[out_obj_id]["frame"].append(fidx)
 
-        with ThreadPoolExecutor(max_workers=4) as executor:
-            list(tqdm.tqdm(
-                executor.map(_process_frame, range(n_frames)),
-                total=n_frames,
-            ))
+        # Sequential decoding keeps both GPU transfers and host memory bounded
+        # to one frame. PNG encoding remains a small part of total SAM runtime.
+        for frame_idx in tqdm.tqdm(range(n_frames)):
+            _process_frame(frame_idx)
 
         # Run bbox pruning on sampled frames
         for frame_idx in range(0, n_frames, vis_frame_stride):
@@ -1444,6 +1498,8 @@ class SegmentMultipleFrames:
                 video_filename="masked_outputs.mp4",
                 remove_images=bool(export_cfg.get("remove_masked_outputs_images", True)),
             )
+        if isinstance(video_segments, MaskStore):
+            video_segments.close()
         return save_masks
 
 
@@ -1626,6 +1682,7 @@ class SegmentMultipleFrames:
                 return None
             self.save_picked_masks(masks, out_path)
             self.compute_clip_features(masks)
+            self._finalize_mask_cache(masks, out_path)
             if len(self.subject_feature_bank) == 0:
                 self.initialize_subject_feature_bank(masks, expected_subjects=expected_subjects)
 
@@ -1661,6 +1718,7 @@ class SegmentMultipleFrames:
                 )
             self.save_picked_masks(new_mask_data, out_path)
             self.compute_clip_features(new_mask_data)
+            self._finalize_mask_cache(new_mask_data, out_path)
             try:
                 self.plot_tsne(new_mask_data, out_path)
             except Exception as exc:
@@ -2205,6 +2263,8 @@ class SegmentMultipleFrames:
         Controlled by the ``masks:`` config section.
         """
         mask_cfg = self.assignment_config.get("masks", {})
+        is_store = isinstance(video_segments, MaskStore)
+        frame_ids = video_segments.frames() if is_store else sorted(video_segments.keys())
 
         # Step 1: merge duplicates
         if bool(mask_cfg.get("merge_duplicate_tracklets", True)):
@@ -2223,14 +2283,22 @@ class SegmentMultipleFrames:
                 min_area = 1000
 
             for obj_id in list(detected_ids):
-                real_frames = sum(
-                    1 for fidx in video_segments
-                    if obj_id in video_segments[fidx] and (
-                        video_segments[fidx][obj_id][0] if video_segments[fidx][obj_id].ndim == 3
-                        else video_segments[fidx][obj_id]
-                    ).sum() >= min_area
-                )
-                total_frames = sum(1 for fidx in video_segments if obj_id in video_segments[fidx])
+                if is_store:
+                    areas = [video_segments.obj_area(fidx, obj_id) for fidx in frame_ids]
+                    areas = [area for area in areas if area is not None]
+                    real_frames = sum(area >= min_area for area in areas)
+                    total_frames = len(areas)
+                else:
+                    real_frames = sum(
+                        1 for fidx in frame_ids
+                        if obj_id in video_segments[fidx] and (
+                            video_segments[fidx][obj_id][0] if video_segments[fidx][obj_id].ndim == 3
+                            else video_segments[fidx][obj_id]
+                        ).sum() >= min_area
+                    )
+                    total_frames = sum(
+                        1 for fidx in frame_ids if obj_id in video_segments[fidx]
+                    )
                 if total_frames > 0 and real_frames / total_frames < min_frame_ratio:
                     self._log_warn(
                         f"[{cam_name}] Discarding tracklet {obj_id}: mask too small on "
@@ -2238,8 +2306,11 @@ class SegmentMultipleFrames:
                         f"(min_area={min_area}px, min_frame_ratio={min_frame_ratio})."
                     )
                     detected_ids = [d for d in detected_ids if d != obj_id]
-                    for fidx in video_segments:
-                        video_segments[fidx].pop(obj_id, None)
+                    if is_store:
+                        video_segments.discard_obj(obj_id)
+                    else:
+                        for fidx in frame_ids:
+                            video_segments[fidx].pop(obj_id, None)
 
         return video_segments, detected_ids
 
@@ -2257,7 +2328,8 @@ class SegmentMultipleFrames:
         if len(detected_ids) < 2:
             return video_segments, detected_ids
 
-        sorted_frames = sorted(video_segments.keys())
+        is_store = isinstance(video_segments, MaskStore)
+        sorted_frames = video_segments.frames() if is_store else sorted(video_segments.keys())
         n_sample = min(sample_count, len(sorted_frames))
         sample_idxs = [sorted_frames[int(i)] for i in
                        np.linspace(0, len(sorted_frames) - 1, n_sample, dtype=int)]
@@ -2267,10 +2339,15 @@ class SegmentMultipleFrames:
         for oid in detected_ids:
             areas = []
             for fidx in sample_idxs:
-                mask = video_segments[fidx].get(oid)
-                if mask is not None:
-                    m = mask[0] if mask.ndim == 3 else mask
-                    areas.append(float(m.sum()))
+                if is_store:
+                    area = video_segments.obj_area(fidx, oid)
+                    if area is not None:
+                        areas.append(float(area))
+                else:
+                    mask = video_segments[fidx].get(oid)
+                    if mask is not None:
+                        m = mask[0] if mask.ndim == 3 else mask
+                        areas.append(float(m.sum()))
             id_avg_area[oid] = np.mean(areas) if areas else 0.0
 
         # Compute pairwise IoU
@@ -2281,8 +2358,11 @@ class SegmentMultipleFrames:
                 oid_a, oid_b = ids[i], ids[j]
                 ious = []
                 for fidx in sample_idxs:
-                    mask_a = video_segments[fidx].get(oid_a)
-                    mask_b = video_segments[fidx].get(oid_b)
+                    frame_masks = (
+                        video_segments.frame(fidx) if is_store else video_segments[fidx]
+                    )
+                    mask_a = frame_masks.get(oid_a)
+                    mask_b = frame_masks.get(oid_b)
                     if mask_a is None or mask_b is None:
                         continue
                     ma = (mask_a[0] if mask_a.ndim == 3 else mask_a) > 0
@@ -2314,15 +2394,18 @@ class SegmentMultipleFrames:
                 f"{drop}={id_avg_area[drop]:.0f})"
             )
 
-            # For frames where only the dropped ID exists, transfer its mask
-            for fidx in sorted_frames:
-                seg = video_segments[fidx]
-                has_keep = keep in seg and seg[keep] is not None
-                has_drop = drop in seg and seg[drop] is not None
-                if has_drop and not has_keep:
-                    seg[keep] = seg[drop]
-                # For frames where both exist, keep the larger mask (already in 'keep')
-                seg.pop(drop, None)
+            if is_store:
+                video_segments.merge_obj(drop=drop, keep=keep)
+            else:
+                # For frames where only the dropped ID exists, transfer its mask
+                for fidx in sorted_frames:
+                    seg = video_segments[fidx]
+                    has_keep = keep in seg and seg[keep] is not None
+                    has_drop = drop in seg and seg[drop] is not None
+                    if has_drop and not has_keep:
+                        seg[keep] = seg[drop]
+                    # Where both exist, keep the existing larger tracklet.
+                    seg.pop(drop, None)
 
             absorbed.add(drop)
 
@@ -4073,8 +4156,61 @@ class SegmentMultipleFrames:
             )
 
 
+    def _debug_crop_summary(self):
+        return bool(self.assignment_config.get("exports", {}).get(
+            "debug_crop_summary", False
+        ))
+
+    def _debug_full_masks_npy(self):
+        return bool(self.assignment_config.get("exports", {}).get(
+            "debug_full_masks_npy", False
+        ))
+
+    def _compute_centroids(self, mask_data):
+        """Persist lightweight XY centroids before sampled masks are freed."""
+        for data in mask_data.values():
+            if "mask" not in data:
+                # A previously finalized slim cache already carries centroids.
+                continue
+            centroids = []
+            for mask in data.get("mask", []):
+                point = self._mask_centroid_xy1(np.asarray(mask))
+                centroids.append(
+                    None if point is None else [float(point[0]), float(point[1])]
+                )
+            data["centroid_xy"] = centroids
+        return mask_data
+
+    def _slim_mask_record(self, mask_data):
+        """Drop sampled full images/masks while keeping cross-view galleries."""
+        for data in mask_data.values():
+            data.pop("img", None)
+            data.pop("mask", None)
+        return mask_data
+
+    def _finalize_mask_cache(self, mask_data, output_folder):
+        """Write the reusable cache, slim by default and full only for debug."""
+        self._compute_centroids(mask_data)
+        if not self._debug_full_masks_npy():
+            self._slim_mask_record(mask_data)
+        os.makedirs(output_folder, exist_ok=True)
+        cache_path = os.path.join(output_folder, "masks.npy")
+        np.save(cache_path, mask_data, allow_pickle=True)
+        self._log_info(
+            f"Saved {'full debug' if self._debug_full_masks_npy() else 'slim'} "
+            f"mask cache: {cache_path}"
+        )
+        return mask_data
+
     def compute_clip_features(self, mask_data):
         for mask_id, data in mask_data.items():
+            existing = data.get("features")
+            if existing is not None:
+                try:
+                    if len(existing) > 0:
+                        continue
+                except TypeError:
+                    pass
             # get the bounding boxes
             crops = data.get("img_bbx", [])
             features = self._encode_clip_batch(crops)
@@ -4153,8 +4289,12 @@ class SegmentMultipleFrames:
             plt.close()
 
 
-    def save_picked_masks(self, mask_data, output_folder):
-        self._log_info(f"Generating per-ID mask crop summaries in '{output_folder}'.")
+    def save_picked_masks(self, mask_data, output_folder, render_viz=None):
+        if render_viz is None:
+            render_viz = self._debug_crop_summary()
+        render_viz = bool(render_viz)
+        action = "Generating" if render_viz else "Preparing"
+        self._log_info(f"{action} per-ID mask crops in '{output_folder}'.")
         if len(mask_data) == 0:
             self._log_warn("No mask data available to summarize.")
             return
@@ -4226,48 +4366,60 @@ class SegmentMultipleFrames:
 
         # plot data
         for obj_id, data in mask_data.items():
+            if not all(field in data for field in ("img", "mask", "frame", "bbox")):
+                self._log_info(
+                    f"Object {obj_id}: reusing finalized crops; full sampled masks "
+                    "are not present in the slim cache."
+                )
+                continue
             imgs = data["img"]
             masks = data["mask"]
             frames = data["frame"]
             bboxs = data["bbox"]
             data["img_bbx"] = []
             data["img_bbx_frame"] = []
-            cols = 3  # Number of columns in the grid
-            rows = max(1, (len(frames) + cols - 1) // cols)  # Calculate the number of rows needed
-            fig, axes = plt.subplots(rows, cols, figsize=(15, 5 * rows))
-            axes = axes.flatten()
+            axes = []
+            if render_viz:
+                cols = 3
+                rows = max(1, (len(frames) + cols - 1) // cols)
+                _fig, axes_raw = plt.subplots(rows, cols, figsize=(15, 5 * rows))
+                axes = np.asarray(axes_raw).reshape(-1)
             skipped = 0
             for idx, (img, mask, frame_idx, bbx) in enumerate(zip(imgs, masks, frames, bboxs)):
-                ax = axes[idx]
+                ax = axes[idx] if render_viz else None
                 coords = _sanitize_bbox(bbx, img.shape, mask_arr=mask)
                 if coords is None:
                     skipped += 1
-                    ax.text(0.5, 0.5, "Invalid/empty bbox", ha="center", va="center")
-                    ax.set_title(f"Object {obj_id} Frame {frame_idx}")
-                    ax.axis("off")
+                    if ax is not None:
+                        ax.text(0.5, 0.5, "Invalid/empty bbox", ha="center", va="center")
+                        ax.set_title(f"Object {obj_id} Frame {frame_idx}")
+                        ax.axis("off")
                     continue
                 x1, y1, x2, y2 = coords
                 img_bbx = img[y1:y2, x1:x2]
                 if img_bbx.size == 0:
                     skipped += 1
-                    ax.text(0.5, 0.5, "Empty crop", ha="center", va="center")
-                    ax.set_title(f"Object {obj_id} Frame {frame_idx}")
-                    ax.axis("off")
+                    if ax is not None:
+                        ax.text(0.5, 0.5, "Empty crop", ha="center", va="center")
+                        ax.set_title(f"Object {obj_id} Frame {frame_idx}")
+                        ax.axis("off")
                     continue
 
                 data["img_bbx"].append(img_bbx)
                 data["img_bbx_frame"].append(int(frame_idx))
-                ax.imshow(img_bbx)
-                ax.set_title(f"Object {obj_id} Frame {frame_idx}")
-                ax.axis("off")
+                if ax is not None:
+                    ax.imshow(img_bbx)
+                    ax.set_title(f"Object {obj_id} Frame {frame_idx}")
+                    ax.axis("off")
 
-            # Hide any unused subplots
-            for ax in axes[len(frames):]:
-                ax.axis("off")
-
-            plt.tight_layout()
-            plt.savefig(os.path.join(output_folder, f"person_{obj_id:02d}_crop_summary.png"))
-            plt.close()
+            if render_viz:
+                for ax in axes[len(frames):]:
+                    ax.axis("off")
+                plt.tight_layout()
+                plt.savefig(os.path.join(
+                    output_folder, f"person_{obj_id:02d}_crop_summary.png"
+                ))
+                plt.close()
             if skipped > 0:
                 self._log_warn(
                     f"Object {obj_id}: skipped {skipped} invalid/empty bbox crops while generating summaries."

@@ -2,10 +2,11 @@ import colorsys
 import os
 import platform
 
-# Set OpenGL backend before importing pyrender so cluster jobs can override it
-# via environment variables (e.g., PYOPENGL_PLATFORM=osmesa).
-# if 'PYOPENGL_PLATFORM' not in os.environ:
-os.environ['PYOPENGL_PLATFORM'] = 'egl'
+# Linux cluster jobs normally need a headless EGL context. On Windows,
+# leaving this unset lets PyOpenGL/pyrender select the native backend.
+# Preserve an explicit user override on every platform.
+if platform.system() != "Windows":
+    os.environ.setdefault("PYOPENGL_PLATFORM", "egl")
 
 import numpy as np
 import pyrender
